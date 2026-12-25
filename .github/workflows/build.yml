@@ -1,0 +1,108 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '发版标签（例如 v2.0.0），留空则只构建不发布'
+        required: false
+        default: 'v2.0.0'
+  push:
+    tags:
+      - 'v*'
+
+env:
+  FEEDNAME: devicemanager
+
+jobs:
+  # 同一份源码编两种包格式：
+  #   Moto / Pig：aarch64_cortex-a53 + apk（25.12 系）
+  #   915（NX30 Pro）：aarch64_cortex-a53 + ipk（24.10 系，opkg）
+  build-packages:
+    name: packages aarch64_cortex-a53 ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: openwrt-25.12 apk
+            arch: aarch64_cortex-a53-openwrt-25.12
+            ext: apk
+          - label: openwrt-24.10 ipk
+            arch: aarch64_cortex-a53-openwrt-24.10
+            ext: ipk
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      # SDK 大文件下载偶发被 CDN 掐断（wget exit 4），失败自动重试两次
+      - name: build
+        id: build1
+        continue-on-error: true
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}
+          FEEDNAME: devicemanager
+          PACKAGES: devicemanager luci-app-devicemanager
+          NO_REFRESH_CHECK: true
+
+      - name: build (retry 1)
+        id: build2
+        if: steps.build1.outcome == 'failure'
+        continue-on-error: true
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}
+          FEEDNAME: devicemanager
+          PACKAGES: devicemanager luci-app-devicemanager
+          NO_REFRESH_CHECK: true
+
+      - name: build (retry 2)
+        if: steps.build1.outcome == 'failure' && steps.build2.outcome == 'failure'
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}
+          FEEDNAME: devicemanager
+          PACKAGES: devicemanager luci-app-devicemanager
+          NO_REFRESH_CHECK: true
+
+      - name: bundle
+        run: |
+          ls -lh bin/packages/aarch64_cortex-a53/devicemanager/
+          mkdir -p dist
+          cp bin/packages/aarch64_cortex-a53/devicemanager/*.${{ matrix.ext }} dist/
+          tar -c -z -f dist/devicemanager-aarch64_cortex-a53-${{ matrix.ext }}.tar.gz \
+            -C bin/packages/aarch64_cortex-a53/devicemanager .
+          ls -lh dist/
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-aarch64_cortex-a53-${{ matrix.ext }}
+          path: dist/*
+
+  # 手动触发填了标签、或推 v* 标签时，把 apk + ipk 一起发布到 Releases
+  release:
+    name: release
+    needs: build-packages
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: download bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: list
+        run: ls -lh dist/
+
+      - name: release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          files: dist/*
+          generate_release_notes: true
+          overwrite_files: true
